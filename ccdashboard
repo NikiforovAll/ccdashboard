@@ -1,0 +1,162 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+CONTAINER_NAME="aspire-dashboard"
+IMAGE="mcr.microsoft.com/dotnet/aspire-dashboard"
+UI_PORT="18888"
+OTLP_GRPC_PORT="18889"
+OTLP_HTTP_PORT="18890"
+
+detect_runtime() {
+    if command -v podman &>/dev/null; then
+        echo "podman"
+    elif command -v docker &>/dev/null; then
+        echo "docker"
+    else
+        echo "Error: Neither podman nor docker found" >&2
+        exit 1
+    fi
+}
+
+RUNTIME=$(detect_runtime)
+
+print_env() {
+    cat <<EOF
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:$OTLP_GRPC_PORT
+export OTEL_METRIC_EXPORT_INTERVAL=10000
+export OTEL_LOGS_EXPORT_INTERVAL=5000
+EOF
+}
+
+container_exists() {
+    $RUNTIME container inspect "$CONTAINER_NAME" &>/dev/null
+}
+
+container_running() {
+    [ "$($RUNTIME container inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" = "true" ]
+}
+
+wait_for_login_url() {
+    local max_attempts=30
+    local attempt=0
+    echo "Waiting for dashboard to be ready..."
+    while [ $attempt -lt $max_attempts ]; do
+        local login_url=$($RUNTIME logs "$CONTAINER_NAME" 2>&1 | grep -o 'http://localhost:'"$UI_PORT"'/login?t=[^[:space:]]*' | tail -1)
+        if [ -n "$login_url" ]; then
+            echo ""
+            echo "Login to the dashboard at: $login_url"
+            return 0
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    echo "Warning: Could not find login URL in logs"
+    return 1
+}
+
+start_container() {
+    local was_running=false
+    if container_running; then
+        echo "Dashboard already running (using $RUNTIME)"
+        was_running=true
+    elif container_exists; then
+        echo "Starting existing container..."
+        $RUNTIME start "$CONTAINER_NAME"
+    else
+        echo "Creating and starting container..."
+        $RUNTIME run --rm -d \
+            -p "$UI_PORT:$UI_PORT" \
+            -p "$OTLP_GRPC_PORT:$OTLP_GRPC_PORT" \
+            -p "$OTLP_HTTP_PORT:$OTLP_HTTP_PORT" \
+            --name "$CONTAINER_NAME" \
+            "$IMAGE"
+    fi
+
+    wait_for_login_url
+
+    echo ""
+    echo "OTLP gRPC endpoint: http://localhost:$OTLP_GRPC_PORT"
+    echo "OTLP HTTP endpoint: http://localhost:$OTLP_HTTP_PORT"
+    echo ""
+    echo "To enable Claude Code telemetry, run:"
+    printf '  eval "$(%s env)"\n\n' "$SCRIPT_PATH"
+}
+
+stop_container() {
+    if container_running; then
+        echo "Stopping dashboard..."
+        $RUNTIME stop "$CONTAINER_NAME"
+        echo "Dashboard stopped"
+    else
+        echo "Dashboard is not running"
+    fi
+}
+
+show_status() {
+    echo "Runtime: $RUNTIME"
+    if container_running; then
+        echo "Status: Running"
+        echo "Dashboard: http://localhost:$UI_PORT"
+        echo "OTLP gRPC: http://localhost:$OTLP_GRPC_PORT"
+        echo "OTLP HTTP: http://localhost:$OTLP_HTTP_PORT"
+    elif container_exists; then
+        echo "Status: Stopped"
+    else
+        echo "Status: Not created"
+    fi
+}
+
+show_help() {
+    cat <<EOF
+ccdashboard - Claude Code Telemetry Dashboard Manager
+
+Usage: $SCRIPT_PATH [command]
+
+Commands:
+  start     Start the dashboard (default)
+  stop      Stop the dashboard
+  restart   Restart the dashboard
+  status    Show dashboard status
+  env       Print environment variables for sourcing
+  help      Show this help message
+
+Examples:
+  $SCRIPT_PATH                    # Start dashboard
+  $SCRIPT_PATH status             # Check if running
+  eval "\$($SCRIPT_PATH env)"     # Load telemetry env vars
+EOF
+}
+
+case "${1:-start}" in
+    start)
+        start_container
+        ;;
+    stop)
+        stop_container
+        ;;
+    restart)
+        stop_container
+        start_container
+        ;;
+    status)
+        show_status
+        ;;
+    env)
+        print_env
+        ;;
+    help|--help|-h)
+        show_help
+        ;;
+    *)
+        echo "Unknown command: $1"
+        show_help
+        exit 1
+        ;;
+esac
