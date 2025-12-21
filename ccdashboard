@@ -1,8 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+# Prevent Git Bash from converting Unix paths on Windows
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+# Resolve symlinks to get the actual script location
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "$SOURCE")"
 
 CONTAINER_NAME="aspire-dashboard"
 IMAGE="mcr.microsoft.com/dotnet/aspire-dashboard"
@@ -23,7 +34,134 @@ detect_runtime() {
 
 RUNTIME=$(detect_runtime)
 
-print_env() {
+container_exists() {
+    local name="$1"
+    $RUNTIME container inspect "$name" &>/dev/null
+}
+
+container_running() {
+    local name="$1"
+    [ "$($RUNTIME container inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ]
+}
+
+network_exists() {
+    local name="$1"
+    $RUNTIME network inspect "$name" &>/dev/null
+}
+
+create_network() {
+    local name="$1"
+    if ! network_exists "$name"; then
+        echo "Creating network: $name"
+        $RUNTIME network create "$name"
+    fi
+}
+
+wait_for_port() {
+    local host="$1"
+    local port="$2"
+    local max_attempts="${3:-30}"
+    local attempt=0
+
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s --connect-timeout 1 "http://$host:$port" >/dev/null 2>&1 || \
+           curl -s --connect-timeout 1 --max-time 1 "http://$host:$port" 2>&1 | grep -q "Empty reply\|refused\|Connection reset"; then
+            return 0
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+wait_for_http() {
+    local url="$1"
+    local max_attempts="${2:-30}"
+    local attempt=0
+
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -sf "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+aspire_start() {
+    local aspire_name="ccdashboard-aspire"
+    local aspire_image="mcr.microsoft.com/dotnet/aspire-dashboard"
+
+    if container_running "$aspire_name"; then
+        echo "Aspire dashboard already running (using $RUNTIME)"
+    elif container_exists "$aspire_name"; then
+        echo "Starting existing Aspire container..."
+        $RUNTIME start "$aspire_name"
+    else
+        echo "Creating and starting Aspire container..."
+        $RUNTIME run --rm -d \
+            -p "$UI_PORT:$UI_PORT" \
+            -p "$OTLP_GRPC_PORT:$OTLP_GRPC_PORT" \
+            -p "$OTLP_HTTP_PORT:$OTLP_HTTP_PORT" \
+            --name "$aspire_name" \
+            "$aspire_image"
+    fi
+
+    local max_attempts=30
+    local attempt=0
+    echo "Waiting for Aspire dashboard to be ready..."
+    while [ $attempt -lt $max_attempts ]; do
+        local login_url=$($RUNTIME logs "$aspire_name" 2>&1 | grep -o 'http://localhost:'"$UI_PORT"'/login?t=[^[:space:]]*' | tail -1)
+        if [ -n "$login_url" ]; then
+            echo ""
+            echo "Login to the Aspire dashboard at: $login_url"
+            break
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+
+    if [ $attempt -eq $max_attempts ]; then
+        echo "Warning: Could not find login URL in logs"
+    fi
+
+    echo ""
+    echo "OTLP gRPC endpoint: http://localhost:$OTLP_GRPC_PORT"
+    echo "OTLP HTTP endpoint: http://localhost:$OTLP_HTTP_PORT"
+    echo ""
+    echo "To enable Claude Code telemetry, run:"
+    printf '  eval "$(%s aspire env)"\n\n' "$SCRIPT_PATH"
+}
+
+aspire_stop() {
+    local aspire_name="ccdashboard-aspire"
+    if container_running "$aspire_name"; then
+        echo "Stopping Aspire dashboard..."
+        $RUNTIME stop "$aspire_name"
+        echo "Aspire dashboard stopped"
+    else
+        echo "Aspire dashboard is not running"
+    fi
+}
+
+aspire_status() {
+    local aspire_name="ccdashboard-aspire"
+    echo "Runtime: $RUNTIME"
+    echo "Stack: Aspire Dashboard"
+    if container_running "$aspire_name"; then
+        echo "Status: Running"
+        echo "Dashboard: http://localhost:$UI_PORT"
+        echo "OTLP gRPC: http://localhost:$OTLP_GRPC_PORT"
+        echo "OTLP HTTP: http://localhost:$OTLP_HTTP_PORT"
+    elif container_exists "$aspire_name"; then
+        echo "Status: Stopped"
+    else
+        echo "Status: Not created"
+    fi
+}
+
+aspire_env() {
     cat <<EOF
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_METRICS_EXPORTER=otlp
@@ -35,89 +173,174 @@ export OTEL_LOGS_EXPORT_INTERVAL=5000
 EOF
 }
 
-container_exists() {
-    $RUNTIME container inspect "$CONTAINER_NAME" &>/dev/null
-}
+grafana_start() {
+    local network_name="ccdashboard-network"
+    local otel_name="ccdashboard-otel-collector"
+    local prom_name="ccdashboard-prometheus"
+    local grafana_name="ccdashboard-grafana"
 
-container_running() {
-    [ "$($RUNTIME container inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" = "true" ]
-}
+    local otel_grpc_port="4317"
+    local otel_http_port="4318"
+    local prom_port="9090"
+    local grafana_port="3000"
 
-wait_for_login_url() {
-    local max_attempts=30
-    local attempt=0
-    echo "Waiting for dashboard to be ready..."
-    while [ $attempt -lt $max_attempts ]; do
-        local login_url=$($RUNTIME logs "$CONTAINER_NAME" 2>&1 | grep -o 'http://localhost:'"$UI_PORT"'/login?t=[^[:space:]]*' | tail -1)
-        if [ -n "$login_url" ]; then
-            echo ""
-            echo "Login to the dashboard at: $login_url"
-            return 0
-        fi
-        sleep 1
-        attempt=$((attempt + 1))
-    done
-    echo "Warning: Could not find login URL in logs"
-    return 1
-}
+    create_network "$network_name"
 
-start_container() {
-    local was_running=false
-    if container_running; then
-        echo "Dashboard already running (using $RUNTIME)"
-        was_running=true
-    elif container_exists; then
-        echo "Starting existing container..."
-        $RUNTIME start "$CONTAINER_NAME"
+    if container_running "$otel_name"; then
+        echo "OTel Collector already running"
+    elif container_exists "$otel_name"; then
+        echo "Starting existing OTel Collector..."
+        $RUNTIME start "$otel_name"
     else
-        echo "Creating and starting container..."
-        $RUNTIME run --rm -d \
-            -p "$UI_PORT:$UI_PORT" \
-            -p "$OTLP_GRPC_PORT:$OTLP_GRPC_PORT" \
-            -p "$OTLP_HTTP_PORT:$OTLP_HTTP_PORT" \
-            --name "$CONTAINER_NAME" \
-            "$IMAGE"
+        echo "Creating and starting OTel Collector..."
+        $RUNTIME run -d \
+            --name "$otel_name" \
+            --network "$network_name" \
+            -p "$otel_grpc_port:4317" \
+            -p "$otel_http_port:4318" \
+            -p "8889:8889" \
+            -v "$SCRIPT_DIR/config/otel-collector/otel-collector.yaml:/etc/otel-collector.yaml:ro" \
+            otel/opentelemetry-collector:latest \
+            --config=/etc/otel-collector.yaml
     fi
 
-    wait_for_login_url
+    if container_running "$prom_name"; then
+        echo "Prometheus already running"
+    elif container_exists "$prom_name"; then
+        echo "Starting existing Prometheus..."
+        $RUNTIME start "$prom_name"
+    else
+        echo "Creating and starting Prometheus..."
+        $RUNTIME run -d \
+            --name "$prom_name" \
+            --network "$network_name" \
+            -p "$prom_port:9090" \
+            -v "$SCRIPT_DIR/config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "ccdashboard-prometheus-data:/prometheus" \
+            prom/prometheus:latest
+    fi
+
+    if container_running "$grafana_name"; then
+        echo "Grafana already running"
+    elif container_exists "$grafana_name"; then
+        echo "Starting existing Grafana..."
+        $RUNTIME start "$grafana_name"
+    else
+        echo "Creating and starting Grafana..."
+        $RUNTIME run -d \
+            --name "$grafana_name" \
+            --network "$network_name" \
+            -p "$grafana_port:3000" \
+            -e GF_SECURITY_ADMIN_PASSWORD=admin \
+            -v "$SCRIPT_DIR/config/grafana/datasources:/etc/grafana/provisioning/datasources:ro" \
+            -v "$SCRIPT_DIR/config/grafana/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro" \
+            -v "$SCRIPT_DIR/config/grafana/dashboards/claude-code-metrics.json:/etc/grafana/provisioning/dashboards/claude-code-metrics.json:ro" \
+            -v "ccdashboard-grafana-data:/var/lib/grafana" \
+            grafana/grafana:latest
+    fi
 
     echo ""
-    echo "OTLP gRPC endpoint: http://localhost:$OTLP_GRPC_PORT"
-    echo "OTLP HTTP endpoint: http://localhost:$OTLP_HTTP_PORT"
+    echo "Grafana stack started successfully!"
+    echo "Note: Containers are starting up, may take 30-60 seconds to be fully ready."
+    echo ""
+    echo "Grafana Dashboard: http://localhost:$grafana_port (admin/admin)"
+    echo "Prometheus: http://localhost:$prom_port"
+    echo "OTLP gRPC endpoint: http://localhost:$otel_grpc_port"
+    echo "OTLP HTTP endpoint: http://localhost:$otel_http_port"
     echo ""
     echo "To enable Claude Code telemetry, run:"
     printf '  eval "$(%s env)"\n\n' "$SCRIPT_PATH"
 }
 
-stop_container() {
-    if container_running; then
-        echo "Stopping dashboard..."
-        $RUNTIME stop "$CONTAINER_NAME"
-        echo "Dashboard stopped"
+grafana_stop() {
+    local grafana_name="ccdashboard-grafana"
+    local prom_name="ccdashboard-prometheus"
+    local otel_name="ccdashboard-otel-collector"
+
+    if container_running "$grafana_name"; then
+        echo "Stopping Grafana..."
+        $RUNTIME stop "$grafana_name"
+    fi
+
+    if container_running "$prom_name"; then
+        echo "Stopping Prometheus..."
+        $RUNTIME stop "$prom_name"
+    fi
+
+    if container_running "$otel_name"; then
+        echo "Stopping OTel Collector..."
+        $RUNTIME stop "$otel_name"
+    fi
+
+    echo "Grafana stack stopped"
+}
+
+grafana_status() {
+    local grafana_name="ccdashboard-grafana"
+    local prom_name="ccdashboard-prometheus"
+    local otel_name="ccdashboard-otel-collector"
+
+    echo "Runtime: $RUNTIME"
+    echo "Stack: Grafana + Prometheus + OTel Collector"
+    echo ""
+
+    echo -n "OTel Collector: "
+    if container_running "$otel_name"; then
+        echo "Running"
+    elif container_exists "$otel_name"; then
+        echo "Stopped"
     else
-        echo "Dashboard is not running"
+        echo "Not created"
+    fi
+
+    echo -n "Prometheus: "
+    if container_running "$prom_name"; then
+        echo "Running"
+    elif container_exists "$prom_name"; then
+        echo "Stopped"
+    else
+        echo "Not created"
+    fi
+
+    echo -n "Grafana: "
+    if container_running "$grafana_name"; then
+        echo "Running"
+    elif container_exists "$grafana_name"; then
+        echo "Stopped"
+    else
+        echo "Not created"
+    fi
+
+    if container_running "$grafana_name"; then
+        echo ""
+        echo "Grafana Dashboard: http://localhost:3000"
+        echo "Prometheus: http://localhost:9090"
+        echo "OTLP gRPC: http://localhost:4317"
+        echo "OTLP HTTP: http://localhost:4318"
     fi
 }
 
-show_status() {
-    echo "Runtime: $RUNTIME"
-    if container_running; then
-        echo "Status: Running"
-        echo "Dashboard: http://localhost:$UI_PORT"
-        echo "OTLP gRPC: http://localhost:$OTLP_GRPC_PORT"
-        echo "OTLP HTTP: http://localhost:$OTLP_HTTP_PORT"
-    elif container_exists; then
-        echo "Status: Stopped"
-    else
-        echo "Status: Not created"
-    fi
+grafana_env() {
+    cat <<EOF
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+export OTEL_METRIC_EXPORT_INTERVAL=10000
+export OTEL_LOGS_EXPORT_INTERVAL=5000
+EOF
 }
 
 show_help() {
     cat <<EOF
 ccdashboard - Claude Code Telemetry Dashboard Manager
 
-Usage: $SCRIPT_PATH [command]
+Usage: $SCRIPT_PATH [stack] [command]
+
+Stacks:
+  grafana   Grafana + Prometheus + OTel Collector (default)
+  aspire    .NET Aspire Dashboard
 
 Commands:
   start     Start the dashboard (default)
@@ -128,34 +351,63 @@ Commands:
   help      Show this help message
 
 Examples:
-  $SCRIPT_PATH                    # Start dashboard
-  $SCRIPT_PATH status             # Check if running
-  eval "\$($SCRIPT_PATH env)"     # Load telemetry env vars
+  $SCRIPT_PATH                        # Start Grafana stack
+  $SCRIPT_PATH grafana start          # Start Grafana (explicit)
+  $SCRIPT_PATH aspire start           # Start Aspire dashboard
+  $SCRIPT_PATH status                 # Grafana status
+  $SCRIPT_PATH aspire status          # Aspire status
+  eval "\$($SCRIPT_PATH env)"         # Load Grafana telemetry
+  eval "\$($SCRIPT_PATH aspire env)"  # Load Aspire telemetry
+
+Grafana URLs (when running):
+  - Dashboard: http://localhost:3000 (admin/admin)
+  - Prometheus: http://localhost:9090
+
+Aspire URLs (when running):
+  - Dashboard: http://localhost:18888 (see logs for token)
 EOF
 }
 
-case "${1:-start}" in
+STACK="${1:-grafana}"
+ACTION="${2:-start}"
+
+if [[ "$STACK" =~ ^(start|stop|restart|status|env|help|--help|-h)$ ]]; then
+    ACTION="$STACK"
+    STACK="grafana"
+fi
+
+case "$STACK" in
+    grafana|aspire)
+        ;;
+    *)
+        echo "Unknown stack: $STACK"
+        show_help
+        exit 1
+        ;;
+esac
+
+case "$ACTION" in
     start)
-        start_container
+        ${STACK}_start
         ;;
     stop)
-        stop_container
+        ${STACK}_stop
         ;;
     restart)
-        stop_container
-        start_container
+        ${STACK}_stop
+        ${STACK}_start
         ;;
     status)
-        show_status
+        ${STACK}_status
         ;;
     env)
-        print_env
+        ${STACK}_env
         ;;
     help|--help|-h)
         show_help
         ;;
     *)
-        echo "Unknown command: $1"
+        echo "Unknown action: $ACTION"
         show_help
         exit 1
         ;;
