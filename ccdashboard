@@ -162,7 +162,24 @@ aspire_status() {
 }
 
 aspire_env() {
-    cat <<EOF
+    local format="${1:-shell}"
+
+    if [ "$format" = "--json" ]; then
+        cat <<EOF
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:$OTLP_GRPC_PORT",
+    "OTEL_METRIC_EXPORT_INTERVAL": "10000",
+    "OTEL_LOGS_EXPORT_INTERVAL": "5000"
+  }
+}
+EOF
+    else
+        cat <<EOF
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
@@ -171,6 +188,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:$OTLP_GRPC_PORT
 export OTEL_METRIC_EXPORT_INTERVAL=10000
 export OTEL_LOGS_EXPORT_INTERVAL=5000
 EOF
+    fi
 }
 
 grafana_start() {
@@ -321,7 +339,24 @@ grafana_status() {
 }
 
 grafana_env() {
-    cat <<EOF
+    local format="${1:-shell}"
+
+    if [ "$format" = "--json" ]; then
+        cat <<EOF
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4317",
+    "OTEL_METRIC_EXPORT_INTERVAL": "10000",
+    "OTEL_LOGS_EXPORT_INTERVAL": "5000"
+  }
+}
+EOF
+    else
+        cat <<EOF
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
@@ -330,13 +365,14 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 export OTEL_METRIC_EXPORT_INTERVAL=10000
 export OTEL_LOGS_EXPORT_INTERVAL=5000
 EOF
+    fi
 }
 
 show_help() {
     cat <<EOF
 ccdashboard - Claude Code Telemetry Dashboard Manager
 
-Usage: $SCRIPT_PATH [stack] [command]
+Usage: $SCRIPT_PATH [stack] [command] [options]
 
 Stacks:
   grafana   Grafana + Prometheus + OTel Collector (default)
@@ -348,16 +384,19 @@ Commands:
   restart   Restart the dashboard
   status    Show dashboard status
   env       Print environment variables for sourcing
+            --json    Output in Claude Code settings.json format
   help      Show this help message
 
 Examples:
-  $SCRIPT_PATH                        # Start Grafana stack
-  $SCRIPT_PATH grafana start          # Start Grafana (explicit)
-  $SCRIPT_PATH aspire start           # Start Aspire dashboard
-  $SCRIPT_PATH status                 # Grafana status
-  $SCRIPT_PATH aspire status          # Aspire status
-  eval "\$($SCRIPT_PATH env)"         # Load Grafana telemetry
-  eval "\$($SCRIPT_PATH aspire env)"  # Load Aspire telemetry
+  $SCRIPT_PATH                          # Start Grafana stack
+  $SCRIPT_PATH grafana start            # Start Grafana (explicit)
+  $SCRIPT_PATH aspire start             # Start Aspire dashboard
+  $SCRIPT_PATH status                   # Grafana status
+  $SCRIPT_PATH aspire status            # Aspire status
+  eval "\$($SCRIPT_PATH env)"           # Load Grafana telemetry
+  eval "\$($SCRIPT_PATH aspire env)"    # Load Aspire telemetry
+  $SCRIPT_PATH env --json               # Output JSON for settings.json
+  $SCRIPT_PATH aspire env --json        # Output Aspire JSON config
 
 Grafana URLs (when running):
   - Dashboard: http://localhost:3000 (admin/admin)
@@ -370,10 +409,12 @@ EOF
 
 STACK="${1:-grafana}"
 ACTION="${2:-start}"
+FLAG="${3:-}"
 
 if [[ "$STACK" =~ ^(start|stop|restart|status|env|help|--help|-h)$ ]]; then
     ACTION="$STACK"
     STACK="grafana"
+    FLAG="${2:-}"
 fi
 
 case "$STACK" in
@@ -401,7 +442,7 @@ case "$ACTION" in
         ${STACK}_status
         ;;
     env)
-        ${STACK}_env
+        ${STACK}_env "$FLAG"
         ;;
     help|--help|-h)
         show_help
